@@ -96,7 +96,7 @@ Browser downloads (e.g. `<a download>`, `Content-Disposition: attachment`, `Blob
 - **Isolation & limits**:
   - Stored in a per-worker temporary directory under server-generated IDs (`dl_<32hex>`), never using page-supplied filenames as paths. Removed on session close/expiry and cleared on sanitized resume.
   - Origin-confined sessions cancel and reject off-scope `http(s)` / `blob:http(s)` downloads.
-  - Configurable via `BROWSER_DOWNLOAD_MAX_BYTES` (default 50 MiB per file), `BROWSER_DOWNLOAD_SESSION_MAX_BYTES` (default 100 MiB total per session), and `BROWSER_DOWNLOAD_MAX_COUNT` (default 50 per session).
+  - Configurable retained-file limits via `BROWSER_DOWNLOAD_MAX_BYTES` (default 50 MiB per retained file), `BROWSER_DOWNLOAD_SESSION_MAX_BYTES` (default 100 MiB retained total per session), and `BROWSER_DOWNLOAD_MAX_COUNT` (default 50 per session). Byte limits are enforced when copying Chromium's completed temporary artifact into the session store (after which Playwright's temporary copy is deleted); Chromium's in-flight transfer prior to completion is an accepted residual bounded by session lifetime and container `/tmp` limits.
 
 ## Cookie jars (persistent authenticated browser state)
 

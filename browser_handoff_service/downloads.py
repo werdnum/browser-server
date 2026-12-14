@@ -268,6 +268,8 @@ class _DownloadEntry:
     info: DownloadInfo
     path: str | None = None
     done_event: asyncio.Event = field(default_factory=asyncio.Event)
+    playwright_download: Any = None
+    finalize_task: asyncio.Task[Any] | None = None
 
 
 DownloadChangeCallback = Callable[[str, DownloadInfo], None]
@@ -278,7 +280,12 @@ class SessionDownloadStore:
 
     Files are persisted in an isolated per-worker temporary directory strictly
     under their server-generated ``download_id`` and wiped on session cleanup
-    or sanitized resume.
+    or sanitized resume. ``BROWSER_DOWNLOAD_MAX_BYTES`` and
+    ``BROWSER_DOWNLOAD_SESSION_MAX_BYTES`` bound the retained copies stored and
+    served by the API (checked once Chromium finishes writing its temporary
+    artifact, after which Playwright's copy is deleted); Chromium's in-flight
+    temporary artifact prior to completion is bounded by session lifetime and
+    container ``/tmp`` limits.
     """
 
     def __init__(self, worker_id: str) -> None:
@@ -355,6 +362,12 @@ class SessionDownloadStore:
             raise DownloadNotFoundError(download_id)
         if entry.info.size_bytes is not None and entry.info.state == "completed":
             self._total_bytes = max(0, self._total_bytes - entry.info.size_bytes)
+        if entry.finalize_task is not None and not entry.finalize_task.done():
+            entry.finalize_task.cancel()
+        if entry.playwright_download is not None:
+            pending_download = entry.playwright_download
+            entry.playwright_download = None
+            self._spawn_dispose(pending_download)
         if entry.path:
             try:
                 os.unlink(entry.path)
@@ -551,12 +564,12 @@ class SessionDownloadStore:
     def start_playwright_download(self, download: Any, *, blocked_reason: str | None = None) -> DownloadInfo | None:
         """Bind a Playwright ``Download`` event to this session and finalize it asynchronously."""
         if self._closed:
-            self._spawn_cancel(download)
+            self._spawn_dispose(download)
             return None
         max_count = download_max_count()
         if len(self._entries) >= max_count:
             logger.warning("worker %s reached max download count (%d); cancelling download", self.worker_id, max_count)
-            self._spawn_cancel(download)
+            self._spawn_dispose(download)
             return None
 
         download_id = f"dl_{uuid4().hex}"
@@ -579,7 +592,7 @@ class SessionDownloadStore:
             self._entries[download_id] = entry
             self._new_event.set()
             self._notify("download_failed", info.model_copy())
-            self._spawn_cancel(download)
+            self._spawn_dispose(download)
             return info.model_copy()
 
         info = DownloadInfo(
@@ -589,38 +602,49 @@ class SessionDownloadStore:
             state="in_progress",
             created_at=created,
         )
-        entry = _DownloadEntry(info=info)
+        entry = _DownloadEntry(info=info, playwright_download=download)
         self._entries[download_id] = entry
         self._new_event.set()
         self._notify("download_started", info.model_copy())
 
         task = asyncio.create_task(self._finalize_playwright_download(download_id, entry, download))
+        entry.finalize_task = task
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
         return info.model_copy()
 
-    def _spawn_cancel(self, download: Any) -> None:
-        cancel = getattr(download, "cancel", None)
-        if not callable(cancel):
-            return
-
-        async def _cancel() -> None:
+    @staticmethod
+    async def _dispose_playwright_download(download: Any) -> None:
+        cancel_fn = getattr(download, "cancel", None)
+        if callable(cancel_fn):
             try:
-                await cancel()
+                await cancel_fn()
+            except Exception:
+                pass
+        delete_fn = getattr(download, "delete", None)
+        if callable(delete_fn):
+            try:
+                await delete_fn()
             except Exception:
                 pass
 
-        task = asyncio.create_task(_cancel())
+    def _spawn_dispose(self, download: Any) -> None:
+        task = asyncio.create_task(self._dispose_playwright_download(download))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
     async def _finalize_playwright_download(self, download_id: str, entry: _DownloadEntry, download: Any) -> None:
         dest: str | None = None
+        pw_disposed = False
         try:
             failure = await download.failure()
             if self._entries.get(download_id) is not entry or self._closed:
+                await self._dispose_playwright_download(download)
+                pw_disposed = True
                 return
             if failure:
+                await self._dispose_playwright_download(download)
+                pw_disposed = True
                 entry.info = entry.info.model_copy(
                     update={"state": "failed", "error": str(failure)[:500], "completed_at": now_utc()}
                 )
@@ -630,8 +654,12 @@ class SessionDownloadStore:
 
             src_path = await download.path()
             if self._entries.get(download_id) is not entry or self._closed:
+                await self._dispose_playwright_download(download)
+                pw_disposed = True
                 return
             if not src_path:
+                await self._dispose_playwright_download(download)
+                pw_disposed = True
                 entry.info = entry.info.model_copy(
                     update={"state": "failed", "error": "download file path unavailable", "completed_at": now_utc()}
                 )
@@ -666,6 +694,7 @@ class SessionDownloadStore:
                         await delete_fn()
                     except Exception:
                         pass
+                pw_disposed = True
 
             # Re-check after thread hop in case the download was deleted or session cleared/closed.
             if self._entries.get(download_id) is not entry or self._closed:
@@ -721,20 +750,35 @@ class SessionDownloadStore:
                     os.unlink(dest)
                 except OSError:
                     pass
+            if not pw_disposed:
+                await self._dispose_playwright_download(download)
             if self._entries.get(download_id) is entry and not self._closed:
                 entry.info = entry.info.model_copy(
                     update={"state": "failed", "error": str(exc)[:500], "completed_at": now_utc()}
                 )
                 entry.done_event.set()
                 self._notify("download_failed", entry.info.model_copy())
+        finally:
+            entry.playwright_download = None
+            entry.finalize_task = None
 
     async def clear(self) -> None:
-        """Cancel in-flight downloads and remove all stored files for this session."""
+        """Cancel in-flight downloads, dispose browser artifacts, and remove stored files."""
+        pending_downloads = [
+            entry.playwright_download for entry in self._entries.values() if entry.playwright_download is not None
+        ]
+        for entry in self._entries.values():
+            entry.playwright_download = None
         tasks = list(self._tasks)
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        if pending_downloads:
+            await asyncio.gather(
+                *(self._dispose_playwright_download(dl) for dl in pending_downloads),
+                return_exceptions=True,
+            )
         for entry in self._entries.values():
             if entry.path:
                 try:

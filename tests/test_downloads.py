@@ -9,6 +9,7 @@ from browser_handoff_service import main
 from browser_handoff_service.downloads import (
     DownloadNotFoundError,
     DownloadValidationError,
+    SessionDownloadStore,
     content_disposition_header,
     download_source_origin,
     guess_download_mime_type,
@@ -409,3 +410,54 @@ async def test_session_close_removes_download_directory_and_returns_410():
         assert after_close_item.status_code == 410
         with pytest.raises(DownloadNotFoundError):
             worker.get_download(dl.download_id)
+
+
+class _StubPlaywrightDownload:
+    def __init__(self, filename: str = "stream.csv", url: str = "https://bank.example/stream.csv") -> None:
+        self.suggested_filename = filename
+        self.url = url
+        self._done = asyncio.Event()
+        self.cancelled = False
+        self.deleted = False
+
+    async def failure(self) -> str | None:
+        await self._done.wait()
+        return "canceled" if self.cancelled else None
+
+    async def path(self) -> str | None:
+        return None
+
+    async def cancel(self) -> None:
+        self.cancelled = True
+        self._done.set()
+
+    async def delete(self) -> None:
+        self.deleted = True
+
+
+@pytest.mark.asyncio
+async def test_delete_and_clear_dispose_pending_playwright_downloads():
+    store = SessionDownloadStore("worker_dispose")
+    try:
+        dl1 = _StubPlaywrightDownload("first.csv")
+        info1 = store.start_playwright_download(dl1)
+        assert info1 is not None
+        assert info1.state == "in_progress"
+
+        # Deleting an in_progress download cancels and deletes the underlying Playwright download.
+        store.delete(info1.download_id)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert dl1.cancelled is True
+        assert dl1.deleted is True
+
+        # clear() (used on sanitized resume) cancels and deletes remaining pending Playwright downloads.
+        dl2 = _StubPlaywrightDownload("second.csv")
+        info2 = store.start_playwright_download(dl2)
+        assert info2 is not None
+        await store.clear()
+        assert dl2.cancelled is True
+        assert dl2.deleted is True
+        assert store.list_downloads() == []
+    finally:
+        await store.cleanup()
