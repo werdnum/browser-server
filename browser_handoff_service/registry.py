@@ -7,9 +7,10 @@ import logging
 import re
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Any, cast
+from typing import Any, BinaryIO, cast
 from uuid import uuid4
 
+from .downloads import validate_download_id
 from .jars import (
     JarRevokedError,
     JarStore,
@@ -33,6 +34,8 @@ from .models import (
     BrowserSession,
     CookieJarMeta,
     CreateSessionRequest,
+    DownloadInfo,
+    DownloadListResponse,
     FilledField,
     FillPaymentRequest,
     FillPaymentResponse,
@@ -409,6 +412,28 @@ class SessionRegistry:
             timezone_id=session.timezone_id,
             mask_protected=session.readback_protected,
         )
+
+        def _on_download_event(event_type: str, info: DownloadInfo) -> None:
+            # Never leak filenames/URLs from human-controlled or terminal states onto the agent SSE stream.
+            if session.state not in AGENT_COMMAND_STATES or session.lease_owner != LeaseOwner.AGENT:
+                return
+            meta: dict[str, Any] = {
+                "download_id": info.download_id,
+                "suggested_filename": info.suggested_filename,
+                "url_redacted": info.url_redacted,
+                "state": info.state,
+            }
+            if info.size_bytes is not None:
+                meta["size_bytes"] = info.size_bytes
+            if info.mime_type is not None:
+                meta["mime_type"] = info.mime_type
+            if info.sha256 is not None:
+                meta["sha256"] = info.sha256
+            if info.error is not None:
+                meta["error"] = info.error
+            self._event(session, event_type, "service", metadata=meta)
+
+        worker.set_download_callback(_on_download_event)
         self.workers[session.worker_id or ""] = worker
         try:
             await worker.start()
@@ -1238,6 +1263,126 @@ class SessionRegistry:
             )
             return response
 
+    # -- downloads ----------------------------------------------------------
+
+    async def _require_agent_worker_locked(self, session: BrowserSession, action: str) -> BrowserRuntime:
+        self._raise_if_expired(session)
+        if session.state in TERMINAL_STATES:
+            raise SessionInactiveError(f"session is no longer active ({session.state})")
+        if session.state not in AGENT_COMMAND_STATES or session.lease_owner != LeaseOwner.AGENT:
+            raise AuthorizationError(f"{action} denied unless the agent owns the lease")
+        await self._enforce_jar_not_revoked_locked(session)
+        worker = self.workers.get(session.worker_id or "")
+        if worker is None or worker.closed:
+            session.lease_owner = LeaseOwner.NONE
+            session.state = SessionState.FAILED
+            session.updated_at = now_utc()
+            self._event(session, "worker_failed", "service", metadata={"reason": "missing_worker"})
+            raise ConflictError("worker is not available")
+        return worker
+
+    async def list_downloads(self, session_id: str) -> DownloadListResponse:
+        session = self.get(session_id)
+        async with self.locks[session_id]:
+            worker = await self._require_agent_worker_locked(session, "download listing is")
+            downloads = worker.list_downloads()
+            session.idle_expires_at = min(now_utc() + timedelta(minutes=15), session.expires_at)
+            session.updated_at = now_utc()
+            return DownloadListResponse(session_id=session_id, downloads=downloads)
+
+    async def get_download(self, session_id: str, download_id: str, *, wait_seconds: float = 0.0) -> DownloadInfo:
+        validate_download_id(download_id)
+        session = self.get(session_id)
+        done_event: asyncio.Event | None = None
+        async with self.locks[session_id]:
+            worker = await self._require_agent_worker_locked(session, "download access is")
+            info, event = worker.get_download_wait_handle(download_id)
+            if wait_seconds > 0 and info.state == "in_progress":
+                done_event = event
+            else:
+                session.idle_expires_at = min(now_utc() + timedelta(minutes=15), session.expires_at)
+                session.updated_at = now_utc()
+                return info
+
+        # Release the per-session lock while waiting for an in-flight download so concurrent
+        # close/expiry/revocation is never blocked by a slow transfer.
+        try:
+            await asyncio.wait_for(done_event.wait(), timeout=wait_seconds)
+        except TimeoutError:
+            pass
+
+        async with self.locks[session_id]:
+            worker = await self._require_agent_worker_locked(session, "download access is")
+            info = worker.get_download(download_id)
+            session.idle_expires_at = min(now_utc() + timedelta(minutes=15), session.expires_at)
+            session.updated_at = now_utc()
+            return info
+
+    async def open_download_content(
+        self, session_id: str, download_id: str, *, wait_seconds: float = 0.0
+    ) -> tuple[DownloadInfo, BinaryIO]:
+        validate_download_id(download_id)
+        session = self.get(session_id)
+        done_event: asyncio.Event | None = None
+        async with self.locks[session_id]:
+            worker = await self._require_agent_worker_locked(session, "download content access is")
+            info, event = worker.get_download_wait_handle(download_id)
+            if wait_seconds > 0 and info.state == "in_progress":
+                done_event = event
+            else:
+                info, handle = worker.open_download_content(download_id)
+                session.idle_expires_at = min(now_utc() + timedelta(minutes=15), session.expires_at)
+                session.updated_at = now_utc()
+                self._event(
+                    session,
+                    "download_fetched",
+                    "agent",
+                    metadata={
+                        "download_id": info.download_id,
+                        "suggested_filename": info.suggested_filename,
+                        "size_bytes": info.size_bytes,
+                    },
+                )
+                return info, handle
+
+        try:
+            await asyncio.wait_for(done_event.wait(), timeout=wait_seconds)
+        except TimeoutError:
+            pass
+
+        async with self.locks[session_id]:
+            worker = await self._require_agent_worker_locked(session, "download content access is")
+            info, handle = worker.open_download_content(download_id)
+            session.idle_expires_at = min(now_utc() + timedelta(minutes=15), session.expires_at)
+            session.updated_at = now_utc()
+            self._event(
+                session,
+                "download_fetched",
+                "agent",
+                metadata={
+                    "download_id": info.download_id,
+                    "suggested_filename": info.suggested_filename,
+                    "size_bytes": info.size_bytes,
+                },
+            )
+            return info, handle
+
+    async def delete_download(self, session_id: str, download_id: str) -> DownloadInfo:
+        validate_download_id(download_id)
+        session = self.get(session_id)
+        async with self.locks[session_id]:
+            worker = await self._require_agent_worker_locked(session, "download deletion is")
+            info = worker.delete_download(download_id)
+            session.idle_expires_at = min(now_utc() + timedelta(minutes=15), session.expires_at)
+            session.updated_at = now_utc()
+            self._event(
+                session,
+                "download_deleted",
+                "agent",
+                metadata={"download_id": info.download_id, "suggested_filename": info.suggested_filename},
+            )
+            return info
+
     # -- cookie jars --------------------------------------------------------
     def _require_jars_enabled(self) -> None:
         if not self.jar_store.enabled:
@@ -1765,6 +1910,7 @@ class SessionRegistry:
             self._event(session, "sanitize_failed", "service", metadata={"reason": "missing_worker"})
             raise ConflictError("worker is not available for sanitization")
         await worker.command(AgentCommandRequest(type="close_page"))
+        await worker.clear_downloads()
         session.current_origin = None
         session.current_url_redacted = None
         session.current_title_redacted = None

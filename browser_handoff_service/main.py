@@ -17,7 +17,7 @@ import anyio
 import httpx
 import jwt
 import websockets
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
@@ -25,6 +25,13 @@ from jinja2 import Environment, StrictUndefined, select_autoescape
 from pydantic import HttpUrl, TypeAdapter, ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from .downloads import (
+    DOWNLOAD_WAIT_MAX_SECONDS,
+    DownloadNotFoundError,
+    DownloadNotReadyError,
+    DownloadValidationError,
+    content_disposition_header,
+)
 from .jars import (
     JarDecryptError,
     JarDisabledError,
@@ -45,6 +52,8 @@ from .models import (
     ClaimRequest,
     CookieJarMeta,
     CreateSessionRequest,
+    DownloadInfo,
+    DownloadListResponse,
     ExtendRequest,
     FillPaymentRequest,
     FillPaymentResponse,
@@ -1029,6 +1038,12 @@ def require_agent_auth(authorization: str | None = Header(default=None)) -> Auth
 def map_errors(exc: Exception) -> HTTPException:
     if isinstance(exc, NotFoundError):
         return HTTPException(status_code=404, detail="unknown session")
+    if isinstance(exc, DownloadNotFoundError):
+        return HTTPException(status_code=404, detail="unknown download")
+    if isinstance(exc, DownloadValidationError):
+        return HTTPException(status_code=400, detail=str(exc))
+    if isinstance(exc, DownloadNotReadyError):
+        return HTTPException(status_code=409, detail=str(exc))
     if isinstance(exc, AuthorizationError):
         return HTTPException(status_code=403, detail=str(exc))
     if isinstance(exc, SessionInactiveError):
@@ -1271,6 +1286,94 @@ async def webmcp_call(session_id: str, req: WebMCPCallRequest):
     HTTP 200 with a typed status/reason; lease/session/worker failures map to HTTP 4xx/5xx."""
     try:
         return await registry.webmcp_call(session_id, req)
+    except Exception as exc:
+        raise map_errors(exc) from exc
+
+
+_DOWNLOAD_STREAM_CHUNK_BYTES = 64 * 1024
+
+
+@app.get(
+    "/v1/sessions/{session_id}/downloads",
+    response_model=DownloadListResponse,
+    dependencies=[Depends(require_agent_auth)],
+)
+async def list_downloads(session_id: str):
+    """List files downloaded in this session while the agent owns the lease."""
+    try:
+        return await registry.list_downloads(session_id)
+    except Exception as exc:
+        raise map_errors(exc) from exc
+
+
+@app.get(
+    "/v1/sessions/{session_id}/downloads/{download_id}",
+    response_model=DownloadInfo,
+    dependencies=[Depends(require_agent_auth)],
+)
+async def get_download(
+    session_id: str,
+    download_id: str,
+    wait_seconds: float = Query(default=0.0, ge=0.0, le=DOWNLOAD_WAIT_MAX_SECONDS),
+):
+    """Return metadata for a single download, optionally waiting for completion."""
+    try:
+        return await registry.get_download(session_id, download_id, wait_seconds=wait_seconds)
+    except Exception as exc:
+        raise map_errors(exc) from exc
+
+
+@app.get(
+    "/v1/sessions/{session_id}/downloads/{download_id}/content",
+    dependencies=[Depends(require_agent_auth)],
+)
+async def get_download_content(
+    session_id: str,
+    download_id: str,
+    wait_seconds: float = Query(default=0.0, ge=0.0, le=DOWNLOAD_WAIT_MAX_SECONDS),
+):
+    """Stream the raw bytes of a completed session download."""
+    try:
+        info, handle = await registry.open_download_content(session_id, download_id, wait_seconds=wait_seconds)
+    except Exception as exc:
+        raise map_errors(exc) from exc
+
+    async def _iter_chunks():
+        try:
+            while True:
+                chunk = await asyncio.to_thread(handle.read, _DOWNLOAD_STREAM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            handle.close()
+
+    headers: dict[str, str] = {
+        "Content-Disposition": content_disposition_header(info.suggested_filename),
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "no-store",
+        "X-Download-Id": info.download_id,
+    }
+    if info.size_bytes is not None:
+        headers["Content-Length"] = str(info.size_bytes)
+    if info.sha256 is not None:
+        headers["X-Download-Sha256"] = info.sha256
+    return StreamingResponse(
+        _iter_chunks(),
+        media_type=info.mime_type or "application/octet-stream",
+        headers=headers,
+    )
+
+
+@app.delete(
+    "/v1/sessions/{session_id}/downloads/{download_id}",
+    response_model=DownloadInfo,
+    dependencies=[Depends(require_agent_auth)],
+)
+async def delete_download(session_id: str, download_id: str):
+    """Delete a downloaded file from the session and reclaim its disk quota."""
+    try:
+        return await registry.delete_download(session_id, download_id)
     except Exception as exc:
         raise map_errors(exc) from exc
 
