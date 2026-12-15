@@ -25,9 +25,11 @@ from httpx import ASGITransport, AsyncClient
 from scripts.macos.install_launch_agent import (
     SERVICE_LABEL,
     UPDATER_LABEL,
+    WATCHDOG_LABEL,
     _ensure_env_file,
     build_service_plist,
     build_updater_plist,
+    build_watchdog_plist,
 )
 
 TEST_SERVICE_TOKEN = "test-service-token"
@@ -42,6 +44,8 @@ def reset_state(monkeypatch: pytest.MonkeyPatch) -> None:
     registry.events.clear()
     registry.tokens.clear()
     registry.workers.clear()
+    registry.consecutive_launch_timeouts = 0
+    registry.last_launch_timeout_error = None
 
 
 class _FakeScreencastSession:
@@ -510,6 +514,7 @@ def test_macos_launch_agent_plist_generation_and_env_seed(tmp_path: Path, monkey
     custom_env = tmp_path / "custom-config" / "browser.env"
     svc = plistlib.loads(build_service_plist(repo_root, log_dir, env_file=custom_env))
     upd = plistlib.loads(build_updater_plist(repo_root, log_dir, interval_seconds=300, env_file=custom_env))
+    wdg = plistlib.loads(build_watchdog_plist(repo_root, log_dir, interval_seconds=60, env_file=custom_env))
 
     assert svc["Label"] == SERVICE_LABEL
     assert svc["LimitLoadToSessionType"] == "Aqua"
@@ -523,6 +528,12 @@ def test_macos_launch_agent_plist_generation_and_env_seed(tmp_path: Path, monkey
     assert upd["StartInterval"] == 300
     assert upd["ProgramArguments"][1].endswith("scripts/macos/self_update.sh")
     assert upd["EnvironmentVariables"] == {"BROWSER_SERVER_ENV_FILE": str(custom_env.resolve())}
+
+    assert wdg["Label"] == WATCHDOG_LABEL
+    assert wdg["LimitLoadToSessionType"] == "Aqua"
+    assert wdg["StartInterval"] == 60
+    assert wdg["ProgramArguments"][1].endswith("scripts/macos/watchdog.sh")
+    assert wdg["EnvironmentVariables"] == {"BROWSER_SERVER_ENV_FILE": str(custom_env.resolve())}
 
     env_file = tmp_path / "cfg" / "env"
     assert _ensure_env_file(env_file) is False
@@ -538,8 +549,10 @@ def test_macos_launch_agent_plist_generation_and_env_seed(tmp_path: Path, monkey
     assert install_launch_agent.main(["--no-load"]) == 0
     written_svc = plistlib.loads((fake_home / "Library" / "LaunchAgents" / f"{SERVICE_LABEL}.plist").read_bytes())
     written_upd = plistlib.loads((fake_home / "Library" / "LaunchAgents" / f"{UPDATER_LABEL}.plist").read_bytes())
+    written_wdg = plistlib.loads((fake_home / "Library" / "LaunchAgents" / f"{WATCHDOG_LABEL}.plist").read_bytes())
     assert written_svc["EnvironmentVariables"]["BROWSER_SERVER_ENV_FILE"] == str(custom_env.resolve())
     assert written_upd["EnvironmentVariables"]["BROWSER_SERVER_ENV_FILE"] == str(custom_env.resolve())
+    assert written_wdg["EnvironmentVariables"]["BROWSER_SERVER_ENV_FILE"] == str(custom_env.resolve())
 
     repo_dir = Path(__file__).resolve().parents[1]
     run_service_text = (repo_dir / "scripts" / "macos" / "run_service.sh").read_text(encoding="utf-8")

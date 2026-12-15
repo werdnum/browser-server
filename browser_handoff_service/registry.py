@@ -59,7 +59,14 @@ from .models import (
     now_utc,
     payment_fill_refused,
 )
-from .runtime import BrowserRuntime, RuntimeUnavailable, StorageTooLarge, make_worker
+from .runtime import (
+    BrowserLaunchTimeoutError,
+    BrowserRuntime,
+    RuntimeUnavailable,
+    StorageTooLarge,
+    WorkerHangError,
+    make_worker,
+)
 from .security import hash_token, mint_token, redact_url
 from .transitions import transition
 from .webmcp import WEBMCP_MAX_ARGS_BYTES, is_webmcp_eligible_origin
@@ -316,6 +323,10 @@ class SessionRegistry:
         self.jar_locks: dict[str, asyncio.Lock] = {}
         # Credential broker for autofill. Unconfigured => autofill refuses; injectable for tests.
         self.keychute = KeychuteClient()
+        # Consecutive browser launch timeouts; reset on any successful launch.
+        # Exposed on /healthz so external watchdogs and liveness probes can restart a wedged host.
+        self.consecutive_launch_timeouts: int = 0
+        self.last_launch_timeout_error: str | None = None
 
     def list_sessions(self) -> list[BrowserSession]:
         return sorted(self.sessions.values(), key=lambda item: item.created_at)
@@ -437,12 +448,32 @@ class SessionRegistry:
         self.workers[session.worker_id or ""] = worker
         try:
             await worker.start()
+        except asyncio.CancelledError:
+            session.state = SessionState.FAILED
+            session.lease_owner = LeaseOwner.NONE
+            session.closed_at = now_utc()
+            self._event(session, "worker_failed", "service", metadata={"reason": "cancelled_during_start"})
+            try:
+                await worker.close()
+            except Exception:
+                pass
+            raise
         except RuntimeUnavailable as exc:
+            if isinstance(exc, BrowserLaunchTimeoutError):
+                self.consecutive_launch_timeouts += 1
+                self.last_launch_timeout_error = str(exc)[:500]
+                logger.warning(
+                    "browser launch timed out (consecutive=%d): %s",
+                    self.consecutive_launch_timeouts,
+                    exc,
+                )
             session.state = SessionState.FAILED
             session.lease_owner = LeaseOwner.NONE
             session.closed_at = now_utc()
             self._event(session, "worker_failed", "service", metadata={"reason": str(exc)[:500]})
             return session, None
+        self.consecutive_launch_timeouts = 0
+        self.last_launch_timeout_error = None
         if loaded is not None:
             # Close the load/revocation race: after registering the session, re-read the jar and
             # tear the just-created context down if it was revoked in the window. Check the SEEDED
@@ -775,7 +806,15 @@ class SessionRegistry:
                 session.updated_at = now_utc()
                 self._event(session, "worker_failed", "service", metadata={"reason": "missing_worker"})
                 raise ConflictError("worker is not available")
-            result = await worker.command(req)
+            try:
+                result = await worker.command(req)
+            except WorkerHangError as exc:
+                session.lease_owner = LeaseOwner.NONE
+                session.state = SessionState.FAILED
+                await self._cleanup_locked(session)
+                session.updated_at = now_utc()
+                self._event(session, "worker_failed", "service", metadata={"reason": str(exc)[:500]})
+                raise
             if req.type in PAGE_STATE_COMMANDS and "url" in result:
                 self._update_page_metadata(session, result)
             ucp = result.get("ucp")
@@ -1874,10 +1913,30 @@ class SessionRegistry:
         finally:
             await worker.close()
 
+    async def close_all(self, *, timeout_seconds: float = 15.0) -> None:
+        """Close every active session concurrently within a bounded shutdown budget."""
+        active_ids = [
+            session_id for session_id, session in list(self.sessions.items()) if session.state not in TERMINAL_STATES
+        ]
+        if not active_ids:
+            return
+        try:
+            async with asyncio.timeout(timeout_seconds):
+                await asyncio.gather(*(self.close(session_id) for session_id in active_ids), return_exceptions=True)
+        except TimeoutError:
+            logger.warning(
+                "shutdown close_all timed out after %.1fs with %d session(s); continuing exit",
+                timeout_seconds,
+                len(active_ids),
+            )
+
     async def reap_expired(self) -> list[str]:
         expired: list[str] = []
         for session_id, session in list(self.sessions.items()):
-            async with self.locks[session_id]:
+            lock = self.locks.get(session_id)
+            if lock is None or lock.locked():
+                continue
+            async with lock:
                 if session.state not in TERMINAL_STATES and (
                     session.idle_expires_at <= now_utc() or session.expires_at <= now_utc()
                 ):

@@ -540,8 +540,9 @@ human handoff viewport transport:
 - `screencast`: forces CDP screencast even on Linux hosts with `Xvfb` installed
   (spawning `Xvfb` for headed Chrome without `x11vnc`/`websockify`).
 
-To install the supervised Aqua `LaunchAgent` plus its 5-minute self-updater
-(`dev.andrewgarrett.browser-server` and `dev.andrewgarrett.browser-server-updater`):
+To install the supervised Aqua `LaunchAgent`, its 5-minute self-updater, and its 60-second
+health watchdog (`dev.andrewgarrett.browser-server`, `dev.andrewgarrett.browser-server-updater`,
+and `dev.andrewgarrett.browser-server-watchdog`):
 
 ```bash
 git clone https://github.com/werdnum/browser-server.git ~/browser-server
@@ -557,3 +558,12 @@ for `active_sessions > 0` both before merging and immediately before restarting 
 back if a session started during dependency sync or if sync fails), and restarts
 `dev.andrewgarrett.browser-server` via `launchctl kickstart -k`. The active-session check
 is best-effort and does not gate concurrent session admission across `launchctl kickstart`.
+
+`scripts/macos/watchdog.sh` probes `/healthz` every 60 seconds (5s timeout). Browser launches,
+commands, and teardown are bounded (`BROWSER_LAUNCH_TIMEOUT_SECONDS=45`,
+`BROWSER_COMMAND_TIMEOUT_SECONDS=90`, `BROWSER_CLOSE_TIMEOUT_SECONDS=10`), and `/healthz`
+flips to HTTP 503 once consecutive launch timeouts reach `BROWSER_UNHEALTHY_LAUNCH_TIMEOUTS`
+(default `3`). After `BROWSER_SERVER_WATCHDOG_FAILURES` (default `2`) consecutive failed
+probes, the watchdog terminates wedged `worker_*_profile_*` Chrome processes and restarts
+`dev.andrewgarrett.browser-server` via `launchctl kickstart -k`; `run_service.sh` also cleans
+up orphaned worker Chrome processes and temp directories on startup.

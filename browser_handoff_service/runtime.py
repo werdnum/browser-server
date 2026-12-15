@@ -9,6 +9,7 @@ import os
 import random
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -51,6 +52,96 @@ _UCP_PROBE_MAX_BYTES = 256 * 1024
 
 # Product token Chromium's headless build puts in its native user agent, in place of "Chrome".
 _HEADLESS_UA_TOKEN = "HeadlessChrome"
+
+DEFAULT_LAUNCH_TIMEOUT_SECONDS = 45.0
+DEFAULT_CLOSE_TIMEOUT_SECONDS = 10.0
+DEFAULT_COMMAND_TIMEOUT_SECONDS = 90.0
+
+
+def _timeout_seconds_from_env(env_name: str, default: float) -> float:
+    raw = os.environ.get(env_name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    if not math.isfinite(value) or value <= 0:
+        return default
+    return value
+
+
+def browser_launch_timeout_seconds() -> float:
+    return _timeout_seconds_from_env("BROWSER_LAUNCH_TIMEOUT_SECONDS", DEFAULT_LAUNCH_TIMEOUT_SECONDS)
+
+
+def browser_close_timeout_seconds() -> float:
+    return _timeout_seconds_from_env("BROWSER_CLOSE_TIMEOUT_SECONDS", DEFAULT_CLOSE_TIMEOUT_SECONDS)
+
+
+def browser_command_timeout_seconds() -> float:
+    return _timeout_seconds_from_env("BROWSER_COMMAND_TIMEOUT_SECONDS", DEFAULT_COMMAND_TIMEOUT_SECONDS)
+
+
+def _child_pids(parent_pid: int) -> list[int]:
+    """Return direct child PIDs of ``parent_pid`` on POSIX hosts, or ``[]`` on failure."""
+    if os.name != "posix" or parent_pid <= 0:
+        return []
+    try:
+        out = subprocess.check_output(
+            ["pgrep", "-P", str(parent_pid)],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    pids: list[int] = []
+    for line in out.splitlines():
+        try:
+            pids.append(int(line.strip()))
+        except ValueError:
+            continue
+    return pids
+
+
+def _descendant_pids(root_pid: int) -> list[int]:
+    """Return descendant PIDs of ``root_pid`` (children before parents) on POSIX hosts."""
+    if os.name != "posix" or root_pid <= 0:
+        return []
+    seen: set[int] = {root_pid}
+    order: list[int] = []
+    frontier = [root_pid]
+    while frontier:
+        parent_pid = frontier.pop(0)
+        for child_pid in _child_pids(parent_pid):
+            if child_pid not in seen:
+                seen.add(child_pid)
+                order.append(child_pid)
+                frontier.append(child_pid)
+    order.reverse()
+    return order
+
+
+def _force_kill_driver_process(proc: Any) -> None:
+    """Force-kill a wedged Playwright driver and any browser descendant processes it spawned."""
+    if proc is None:
+        return
+    pid = getattr(proc, "pid", None)
+    if isinstance(pid, int) and pid > 0:
+        for desc_pid in _descendant_pids(pid):
+            try:
+                os.kill(desc_pid, signal.SIGKILL)
+            except OSError:
+                pass
+    kill = getattr(proc, "kill", None)
+    if callable(kill):
+        try:
+            kill()
+        except ProcessLookupError:
+            pass
+        except OSError:
+            pass
 
 
 def stealth_enabled() -> bool:
@@ -287,6 +378,14 @@ PLUGIN_SYNTHESIS_SCRIPT = """
 
 class RuntimeUnavailable(RuntimeError):
     pass
+
+
+class BrowserLaunchTimeoutError(RuntimeUnavailable):
+    """Browser startup exceeded its launch timeout."""
+
+
+class WorkerHangError(RuntimeUnavailable):
+    """A live browser worker exceeded its hard command timeout and was torn down."""
 
 
 class StorageTooLarge(RuntimeError):
@@ -2290,6 +2389,9 @@ class PlaywrightBrowserWorker:
         self.closed = False
         self._next_ref = 1
         self.action_timeout_ms: float = ACTION_TIMEOUT_MS
+        self.launch_timeout_seconds: float = browser_launch_timeout_seconds()
+        self.close_timeout_seconds: float = browser_close_timeout_seconds()
+        self.command_timeout_seconds: float = browser_command_timeout_seconds()
         self.stealth = stealth_enabled()
         self.persistent = persistent_context_enabled()
         # A persistent context is a real profile on a real display: always headed.
@@ -2411,6 +2513,7 @@ class PlaywrightBrowserWorker:
                 "persistent context; unset it for jar-loaded sessions"
             )
         try:
+            from patchright.async_api import TimeoutError as PlaywrightTimeoutError
             from patchright.async_api import async_playwright
 
             env: dict[str, str | float | bool] = dict(os.environ)
@@ -2468,121 +2571,136 @@ class PlaywrightBrowserWorker:
                 # viewport follows the session form factor.
                 args.append(f"--window-size={self.width},{self.height}")
                 args.append("--window-position=0,0")
-            self._playwright = await async_playwright().start()
-            # BROWSER_CHROMIUM_PATH lets an operator pin a system/sidecar Chrome instead
-            # of the revision bundled with patchright (also how tests can drive a
-            # real browser when only a different revision is installed). Unset => bundled.
-            executable_path = os.environ.get("BROWSER_CHROMIUM_PATH") or None
-            # BROWSER_CHROMIUM_CHANNEL picks a branded channel ("chrome" for real
-            # Google Chrome, installed via `patchright install chrome`; "chromium"
-            # for the full bundled Chromium build with --headless=new). Unset => the
-            # default build, which for headless is the (more detectable) headless shell.
-            channel = os.environ.get("BROWSER_CHROMIUM_CHANNEL", "").strip() or None
-            # The incognito browser is launched before the context kwargs are
-            # assembled: the headless-UA demasking probe below reads the live
-            # browser, so it must run once self._browser exists.
-            incognito_browser: Any = None
-            if not self.persistent:
-                incognito_browser = await self._playwright.chromium.launch(
-                    headless=not self.headed,
-                    channel=channel,
-                    args=args,
-                    ignore_default_args=ignore_default_args,
-                    env=env,
-                    executable_path=executable_path,
-                )
-                self._browser = incognito_browser
-            # Context kwargs shared by the persistent and incognito launch paths.
-            # An explicit context (rather than browser.new_page) so a jar's storage_state
-            # can be seeded at creation and exported back out with
-            # context.storage_state(indexed_db=True).
-            # (Built after the incognito launch above: the headless-UA demasking probe
-            # reads the live browser, so it must run once self._browser exists.)
-            context_kwargs: dict[str, Any] = {"accept_downloads": True}
-            if self.persistent:
-                # The real-profile launch runs on a real display: the OS window IS the
-                # viewport (patchright's no-fingerprint-injection posture); the form
-                # factor is carried by --window-size above.
-                context_kwargs["no_viewport"] = True
-            else:
-                context_kwargs["viewport"] = {"width": self.width, "height": self.height}
-            if self.stealth and not self.headed:
-                # Match screen to the viewport so window.screen doesn't disagree with
-                # window.innerWidth/Height, a mismatch headless defaults can produce.
-                context_kwargs["screen"] = {"width": self.width, "height": self.height}
-                context_kwargs["device_scale_factor"] = 1
-            # Leave the UA alone: the browser's own string always matches its real version
-            # and its Client Hints, which a pinned override drifts away from. The one
-            # exception is the headless build, whose native UA advertises "HeadlessChrome"
-            # — a louder automation tell than any UA we could pin.
-            demasked = await self._demasked_headless_user_agent()
-            if demasked:
-                context_kwargs["user_agent"] = demasked
-            # Apply the resolved IANA timezone so in-page new Date()/Intl report the
-            # caller's local time. On the persistent real-profile path, pass timezone
-            # and locale via process env (TZ) and CLI (--lang) rather than Playwright
-            # context_kwargs: Playwright implements context timezone_id/locale via CDP
-            # Emulation.setTimezoneOverride / setLocaleOverride on every attached
-            # target (including cross-origin Turnstile OOPIFs), which Turnstile flags
-            # as an automation signal (cf_chl_rc_ni / interactive escalation).
-            locale = os.environ.get("BROWSER_LOCALE", "").strip() or "en-US"
-            if self.persistent:
-                if self.timezone_id:
-                    try:
-                        ZoneInfo(self.timezone_id)
-                    except (ZoneInfoNotFoundError, KeyError, ValueError) as exc:
-                        raise RuntimeUnavailable(f"invalid timezone_id: {self.timezone_id}") from exc
-                    env["TZ"] = self.timezone_id
-                if self.stealth:
-                    args.append(f"--lang={locale}")
-            else:
-                if self.timezone_id:
-                    context_kwargs["timezone_id"] = self.timezone_id
-                if self.stealth:
-                    # A stable, common locale beats Chromium's possibly-empty default
-                    # (headless builds can report navigator.languages == []).
-                    context_kwargs["locale"] = locale
-            if self._storage_state is not None:
-                context_kwargs["storage_state"] = self._storage_state
-            if self.confine_origins:
-                # A Service Worker can serve document/form requests that context.route() never
-                # sees, routing around the guard — so block SWs in confined contexts.
-                context_kwargs["service_workers"] = "block"
-            if self.persistent:
-                # The real-profile launch: a per-session temp profile dir (removed in
-                # close(), with a bounded retry for the Linux teardown race where a
-                # just-exited Chromium still holds profile files) rather than an
-                # operator-configured durable one, so the mode changes no retention
-                # posture by itself.
-                self._profile_dir = tempfile.mkdtemp(prefix=f"{self.worker_id}_profile_")
-                self._context = await self._playwright.chromium.launch_persistent_context(
-                    self._profile_dir,
-                    channel=channel,
-                    headless=False,
-                    args=args,
-                    ignore_default_args=ignore_default_args,
-                    env=env,
-                    executable_path=executable_path,
-                    **context_kwargs,
-                )
-                # The real-profile path injects no init script: a real profile on real
-                # Chrome already presents genuine plugins/chrome.webdriver surfaces, and
-                # patching correct surfaces is itself a fingerprint (patchright's
-                # "no fingerprint injection" best practice).
-                self._page = self._context.pages[0] if self._context.pages else await self._context.new_page()
-            else:
-                self._context = await incognito_browser.new_context(**context_kwargs)
-                if self.stealth:
-                    # The incognito build's plugin array is empty; synthesize the real
-                    # Chrome plugin surfaces back on top of the base stealth patches.
-                    await self._context.add_init_script(STEALTH_INIT_SCRIPT + "\n" + PLUGIN_SYNTHESIS_SCRIPT)
-                self._page = await self._context.new_page()
-            if self.headed:
-                await self._await_headed_window_geometry(self._page)
-            self._context.on("page", self._attach_download_listener)
-            self._attach_download_listener(self._page)
-            if self.confine_origins:
-                await self._install_confinement(self._context)
+            async with asyncio.timeout(self.launch_timeout_seconds):
+                self._playwright = await async_playwright().start()
+                # BROWSER_CHROMIUM_PATH lets an operator pin a system/sidecar Chrome instead
+                # of the revision bundled with patchright (also how tests can drive a
+                # real browser when only a different revision is installed). Unset => bundled.
+                executable_path = os.environ.get("BROWSER_CHROMIUM_PATH") or None
+                # BROWSER_CHROMIUM_CHANNEL picks a branded channel ("chrome" for real
+                # Google Chrome, installed via `patchright install chrome`; "chromium"
+                # for the full bundled Chromium build with --headless=new). Unset => the
+                # default build, which for headless is the (more detectable) headless shell.
+                channel = os.environ.get("BROWSER_CHROMIUM_CHANNEL", "").strip() or None
+                launch_timeout_ms = self.launch_timeout_seconds * 1000.0
+                # The incognito browser is launched before the context kwargs are
+                # assembled: the headless-UA demasking probe below reads the live
+                # browser, so it must run once self._browser exists.
+                incognito_browser: Any = None
+                if not self.persistent:
+                    incognito_browser = await self._playwright.chromium.launch(
+                        headless=not self.headed,
+                        channel=channel,
+                        args=args,
+                        ignore_default_args=ignore_default_args,
+                        env=env,
+                        executable_path=executable_path,
+                        timeout=launch_timeout_ms,
+                    )
+                    self._browser = incognito_browser
+                # Context kwargs shared by the persistent and incognito launch paths.
+                # An explicit context (rather than browser.new_page) so a jar's storage_state
+                # can be seeded at creation and exported back out with
+                # context.storage_state(indexed_db=True).
+                # (Built after the incognito launch above: the headless-UA demasking probe
+                # reads the live browser, so it must run once self._browser exists.)
+                context_kwargs: dict[str, Any] = {"accept_downloads": True}
+                if self.persistent:
+                    # The real-profile launch runs on a real display: the OS window IS the
+                    # viewport (patchright's no-fingerprint-injection posture); the form
+                    # factor is carried by --window-size above.
+                    context_kwargs["no_viewport"] = True
+                else:
+                    context_kwargs["viewport"] = {"width": self.width, "height": self.height}
+                if self.stealth and not self.headed:
+                    # Match screen to the viewport so window.screen doesn't disagree with
+                    # window.innerWidth/Height, a mismatch headless defaults can produce.
+                    context_kwargs["screen"] = {"width": self.width, "height": self.height}
+                    context_kwargs["device_scale_factor"] = 1
+                # Leave the UA alone: the browser's own string always matches its real version
+                # and its Client Hints, which a pinned override drifts away from. The one
+                # exception is the headless build, whose native UA advertises "HeadlessChrome"
+                # — a louder automation tell than any UA we could pin.
+                demasked = await self._demasked_headless_user_agent()
+                if demasked:
+                    context_kwargs["user_agent"] = demasked
+                # Apply the resolved IANA timezone so in-page new Date()/Intl report the
+                # caller's local time. On the persistent real-profile path, pass timezone
+                # and locale via process env (TZ) and CLI (--lang) rather than Playwright
+                # context_kwargs: Playwright implements context timezone_id/locale via CDP
+                # Emulation.setTimezoneOverride / setLocaleOverride on every attached
+                # target (including cross-origin Turnstile OOPIFs), which Turnstile flags
+                # as an automation signal (cf_chl_rc_ni / interactive escalation).
+                locale = os.environ.get("BROWSER_LOCALE", "").strip() or "en-US"
+                if self.persistent:
+                    if self.timezone_id:
+                        try:
+                            ZoneInfo(self.timezone_id)
+                        except (ZoneInfoNotFoundError, KeyError, ValueError) as exc:
+                            raise RuntimeUnavailable(f"invalid timezone_id: {self.timezone_id}") from exc
+                        env["TZ"] = self.timezone_id
+                    if self.stealth:
+                        args.append(f"--lang={locale}")
+                else:
+                    if self.timezone_id:
+                        context_kwargs["timezone_id"] = self.timezone_id
+                    if self.stealth:
+                        # A stable, common locale beats Chromium's possibly-empty default
+                        # (headless builds can report navigator.languages == []).
+                        context_kwargs["locale"] = locale
+                if self._storage_state is not None:
+                    context_kwargs["storage_state"] = self._storage_state
+                if self.confine_origins:
+                    # A Service Worker can serve document/form requests that context.route() never
+                    # sees, routing around the guard — so block SWs in confined contexts.
+                    context_kwargs["service_workers"] = "block"
+                if self.persistent:
+                    # The real-profile launch: a per-session temp profile dir (removed in
+                    # close(), with a bounded retry for the Linux teardown race where a
+                    # just-exited Chromium still holds profile files) rather than an
+                    # operator-configured durable one, so the mode changes no retention
+                    # posture by itself.
+                    self._profile_dir = tempfile.mkdtemp(prefix=f"{self.worker_id}_profile_")
+                    self._context = await self._playwright.chromium.launch_persistent_context(
+                        self._profile_dir,
+                        channel=channel,
+                        headless=False,
+                        args=args,
+                        ignore_default_args=ignore_default_args,
+                        env=env,
+                        executable_path=executable_path,
+                        timeout=launch_timeout_ms,
+                        **context_kwargs,
+                    )
+                    # The real-profile path injects no init script: a real profile on real
+                    # Chrome already presents genuine plugins/chrome.webdriver surfaces, and
+                    # patching correct surfaces is itself a fingerprint (patchright's
+                    # "no fingerprint injection" best practice).
+                    self._page = self._context.pages[0] if self._context.pages else await self._context.new_page()
+                else:
+                    self._context = await incognito_browser.new_context(**context_kwargs)
+                    if self.stealth:
+                        # The incognito build's plugin array is empty; synthesize the real
+                        # Chrome plugin surfaces back on top of the base stealth patches.
+                        await self._context.add_init_script(STEALTH_INIT_SCRIPT + "\n" + PLUGIN_SYNTHESIS_SCRIPT)
+                    self._page = await self._context.new_page()
+                if self.headed:
+                    await self._await_headed_window_geometry(self._page)
+                self._context.on("page", self._attach_download_listener)
+                self._attach_download_listener(self._page)
+                if self.confine_origins:
+                    await self._install_confinement(self._context)
+        except asyncio.CancelledError:
+            try:
+                await self.close()
+            except Exception:
+                pass
+            raise
+        except (TimeoutError, PlaywrightTimeoutError) as exc:
+            await self.close()
+            raise BrowserLaunchTimeoutError(
+                f"browser launch timed out after {self.launch_timeout_seconds:.1f}s"
+            ) from exc
         except Exception as exc:
             await self.close()
             raise RuntimeUnavailable(str(exc)) from exc
@@ -2745,7 +2863,18 @@ class PlaywrightBrowserWorker:
         self._nav_off_scope_block = None
         before_downloads = self._downloads.snapshot_states()
         try:
-            result = await self._dispatch_command(request, page)
+            async with asyncio.timeout(self.command_timeout_seconds):
+                result = await self._dispatch_command(request, page)
+        except TimeoutError as exc:
+            logger.warning(
+                "worker %s command %r exceeded %.1fs ceiling; treating browser as hung",
+                self.worker_id,
+                request.type,
+                self.command_timeout_seconds,
+            )
+            raise WorkerHangError(
+                f"browser command {request.type!r} timed out after {self.command_timeout_seconds:.1f}s"
+            ) from exc
         except PlaywrightError:
             if self.confine_origins and self._nav_off_scope_block is not None:
                 return {
@@ -3937,23 +4066,72 @@ class PlaywrightBrowserWorker:
                     out[key] = fval
         return out
 
+    def _playwright_driver_proc(self) -> Any:
+        impl = getattr(self._playwright, "_impl_obj", None)
+        conn = getattr(impl, "_connection", None)
+        transport = getattr(conn, "_transport", None)
+        return getattr(transport, "_proc", None)
+
     async def close(self) -> None:
         self.closed = True
+        driver_proc = self._playwright_driver_proc()
+        force_kill_needed = False
         if self._context is not None:
+            context = self._context
+            self._context = None
             try:
-                await self._context.close()
+                async with asyncio.timeout(self.close_timeout_seconds):
+                    await context.close()
+            except TimeoutError:
+                force_kill_needed = True
+                logger.warning(
+                    "worker %s context.close() timed out after %.1fs; force-killing driver",
+                    self.worker_id,
+                    self.close_timeout_seconds,
+                )
             except Exception:
                 pass
-            self._context = None
+        if self._browser is not None:
+            browser = self._browser
+            self._browser = None
+            try:
+                async with asyncio.timeout(self.close_timeout_seconds):
+                    await browser.close()
+            except TimeoutError:
+                force_kill_needed = True
+                logger.warning(
+                    "worker %s browser.close() timed out after %.1fs; force-killing driver",
+                    self.worker_id,
+                    self.close_timeout_seconds,
+                )
+            except Exception:
+                pass
+        if force_kill_needed:
+            _force_kill_driver_process(driver_proc)
+        if self._playwright is not None:
+            playwright = self._playwright
+            self._playwright = None
+            try:
+                async with asyncio.timeout(self.close_timeout_seconds):
+                    await playwright.stop()
+            except TimeoutError:
+                logger.warning(
+                    "worker %s playwright.stop() timed out after %.1fs; force-killing driver",
+                    self.worker_id,
+                    self.close_timeout_seconds,
+                )
+                _force_kill_driver_process(driver_proc)
+            except Exception:
+                pass
+        self._page = None
         self._download_listener_pages.clear()
         await self._downloads.cleanup()
-        # For a persistent context the browser dies with the context above; the
-        # profile dir is removed after the close releases it. A just-exited
-        # Chromium can still hold profile files (crashpad handler, SingletonLock)
-        # for a moment, so removal is retried briefly rather than failing
-        # teardown; a dir that still cannot be removed is logged and left to the
-        # container's /tmp lifecycle (wiped on pod restart) — an explicitly
-        # bounded residual rather than a silently abandoned deletion.
+        # For a persistent context the browser dies with the context/driver teardown above;
+        # the profile dir is removed after the close releases it. A just-exited Chromium
+        # can still hold profile files (crashpad handler, SingletonLock) for a moment, so
+        # removal is retried briefly rather than failing teardown; a dir that still cannot
+        # be removed is logged and left to temp cleanup — an explicitly bounded residual
+        # rather than a silently abandoned deletion.
         if self._profile_dir is not None:
             profile_dir = self._profile_dir
             self._profile_dir = None
@@ -3970,15 +4148,13 @@ class PlaywrightBrowserWorker:
                         )
                     else:
                         await asyncio.sleep(_PROFILE_CLEANUP_RETRY_SECONDS)
-        if self._browser is not None:
-            await self._browser.close()
-            self._browser = None
-        if self._playwright is not None:
-            await self._playwright.stop()
-            self._playwright = None
         if self._display is not None:
-            self._display.close()
+            display = self._display
             self._display = None
+            try:
+                display.close()
+            except Exception:
+                pass
 
     @property
     def supports_cdp_screencast(self) -> bool:
