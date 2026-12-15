@@ -2742,11 +2742,20 @@ class PlaywrightBrowserWorker:
             return None
         try:
             context = await self._browser.new_context()
+            cancelled = False
             try:
                 page = await context.new_page()
                 user_agent = await page.evaluate("navigator.userAgent")
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
             finally:
-                await context.close()
+                if not cancelled:
+                    try:
+                        async with asyncio.timeout(self.close_timeout_seconds):
+                            await context.close()
+                    except Exception:
+                        pass
         except Exception:
             # A UA probe is a nicety; never fail session start over it.
             return None

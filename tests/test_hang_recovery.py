@@ -118,6 +118,64 @@ async def test_worker_start_times_out_and_cleans_up_profile_and_driver(
 
 
 @pytest.mark.asyncio
+async def test_headless_ua_probe_hang_does_not_block_launch_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("BROWSER_CONTEXT_PERSISTENT", raising=False)
+    monkeypatch.setenv("BROWSER_HEADED", "0")
+    monkeypatch.setenv("BROWSER_LAUNCH_TIMEOUT_SECONDS", "0.05")
+    monkeypatch.setenv("BROWSER_CLOSE_TIMEOUT_SECONDS", "0.05")
+
+    proc = _FakeDriverProc()
+
+    class _HangingPage:
+        async def evaluate(self, _expr: str) -> Any:
+            await asyncio.sleep(5.0)
+            return ""
+
+    class _HangingProbeContext:
+        async def new_page(self) -> Any:
+            return _HangingPage()
+
+        async def close(self) -> None:
+            await asyncio.sleep(5.0)
+
+    class _HangingBrowser:
+        async def new_context(self, **_kwargs: Any) -> Any:
+            return _HangingProbeContext()
+
+        async def close(self) -> None:
+            await asyncio.sleep(5.0)
+
+    class _StubChromium:
+        async def launch(self, **_kwargs: Any) -> Any:
+            return _HangingBrowser()
+
+    pw = _fake_playwright_with_proc(proc, chromium=_StubChromium(), stop_delay=5.0)
+
+    class _AsyncPlaywrightCtx:
+        async def start(self) -> Any:
+            return pw
+
+    monkeypatch.setitem(
+        sys.modules,
+        "patchright.async_api",
+        SimpleNamespace(async_playwright=_AsyncPlaywrightCtx, TimeoutError=RuntimeError, Error=RuntimeError),
+    )
+    monkeypatch.setattr("browser_handoff_service.runtime._child_pids", lambda _pid: [])
+
+    worker = PlaywrightBrowserWorker("worker_ua_probe_hang", headed=False)
+    t0 = time.monotonic()
+    with pytest.raises(BrowserLaunchTimeoutError, match="timed out"):
+        await worker.start()
+    elapsed = time.monotonic() - t0
+
+    assert elapsed < 1.0
+    assert worker.closed is True
+    assert proc.killed is True
+
+
+@pytest.mark.asyncio
 async def test_worker_start_cancellation_cleans_up_profile_and_driver(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
