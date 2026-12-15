@@ -2854,9 +2854,6 @@ class PlaywrightBrowserWorker:
         page = self._page
         from patchright.async_api import Error as PlaywrightError
 
-        if self.mask_protected:
-            await self._apply_frame_protection(page)
-
         # Any action (a click on a link, Enter submitting a form, go_back to an off-scope page) can
         # trigger a navigation the route guard aborts. Reset the flag and, if such an abort escapes
         # a non-navigate action as a Playwright error, return a controlled block instead of a 500.
@@ -2864,6 +2861,8 @@ class PlaywrightBrowserWorker:
         before_downloads = self._downloads.snapshot_states()
         try:
             async with asyncio.timeout(self.command_timeout_seconds):
+                if self.mask_protected:
+                    await self._apply_frame_protection(page)
                 result = await self._dispatch_command(request, page)
         except TimeoutError as exc:
             logger.warning(
@@ -4072,82 +4071,22 @@ class PlaywrightBrowserWorker:
         transport = getattr(conn, "_transport", None)
         return getattr(transport, "_proc", None)
 
-    async def close(self) -> None:
-        self.closed = True
-        driver_proc = self._playwright_driver_proc()
-        force_kill_needed = False
-        if self._context is not None:
-            context = self._context
-            self._context = None
-            try:
-                async with asyncio.timeout(self.close_timeout_seconds):
-                    await context.close()
-            except TimeoutError:
-                force_kill_needed = True
-                logger.warning(
-                    "worker %s context.close() timed out after %.1fs; force-killing driver",
-                    self.worker_id,
-                    self.close_timeout_seconds,
-                )
-            except Exception:
-                pass
-        if self._browser is not None:
-            browser = self._browser
-            self._browser = None
-            try:
-                async with asyncio.timeout(self.close_timeout_seconds):
-                    await browser.close()
-            except TimeoutError:
-                force_kill_needed = True
-                logger.warning(
-                    "worker %s browser.close() timed out after %.1fs; force-killing driver",
-                    self.worker_id,
-                    self.close_timeout_seconds,
-                )
-            except Exception:
-                pass
-        if force_kill_needed:
-            _force_kill_driver_process(driver_proc)
-        if self._playwright is not None:
-            playwright = self._playwright
-            self._playwright = None
-            try:
-                async with asyncio.timeout(self.close_timeout_seconds):
-                    await playwright.stop()
-            except TimeoutError:
-                logger.warning(
-                    "worker %s playwright.stop() timed out after %.1fs; force-killing driver",
-                    self.worker_id,
-                    self.close_timeout_seconds,
-                )
-                _force_kill_driver_process(driver_proc)
-            except Exception:
-                pass
+    def _force_cleanup_sync(self, driver_proc: Any) -> None:
+        """Synchronous last-resort teardown used when async close is cancelled."""
+        _force_kill_driver_process(driver_proc)
+        self._context = None
+        self._browser = None
+        self._playwright = None
         self._page = None
         self._download_listener_pages.clear()
-        await self._downloads.cleanup()
-        # For a persistent context the browser dies with the context/driver teardown above;
-        # the profile dir is removed after the close releases it. A just-exited Chromium
-        # can still hold profile files (crashpad handler, SingletonLock) for a moment, so
-        # removal is retried briefly rather than failing teardown; a dir that still cannot
-        # be removed is logged and left to temp cleanup — an explicitly bounded residual
-        # rather than a silently abandoned deletion.
+        download_dir = getattr(self._downloads, "_dir", None)
+        if download_dir is not None:
+            self._downloads._dir = None
+            shutil.rmtree(download_dir, ignore_errors=True)
         if self._profile_dir is not None:
             profile_dir = self._profile_dir
             self._profile_dir = None
-            for attempt in range(_PROFILE_CLEANUP_ATTEMPTS):
-                try:
-                    shutil.rmtree(profile_dir)
-                    break
-                except OSError:
-                    if attempt == _PROFILE_CLEANUP_ATTEMPTS - 1:
-                        logger.warning(
-                            "persistent profile %s could not be removed after the browser "
-                            "exited; leaving it to the container's /tmp lifecycle",
-                            profile_dir,
-                        )
-                    else:
-                        await asyncio.sleep(_PROFILE_CLEANUP_RETRY_SECONDS)
+            shutil.rmtree(profile_dir, ignore_errors=True)
         if self._display is not None:
             display = self._display
             self._display = None
@@ -4155,6 +4094,95 @@ class PlaywrightBrowserWorker:
                 display.close()
             except Exception:
                 pass
+
+    async def close(self) -> None:
+        self.closed = True
+        driver_proc = self._playwright_driver_proc()
+        force_kill_needed = False
+        try:
+            if self._context is not None:
+                context = self._context
+                self._context = None
+                try:
+                    async with asyncio.timeout(self.close_timeout_seconds):
+                        await context.close()
+                except TimeoutError:
+                    force_kill_needed = True
+                    logger.warning(
+                        "worker %s context.close() timed out after %.1fs; force-killing driver",
+                        self.worker_id,
+                        self.close_timeout_seconds,
+                    )
+                except Exception:
+                    pass
+            if self._browser is not None:
+                browser = self._browser
+                self._browser = None
+                if not force_kill_needed:
+                    try:
+                        async with asyncio.timeout(self.close_timeout_seconds):
+                            await browser.close()
+                    except TimeoutError:
+                        force_kill_needed = True
+                        logger.warning(
+                            "worker %s browser.close() timed out after %.1fs; force-killing driver",
+                            self.worker_id,
+                            self.close_timeout_seconds,
+                        )
+                    except Exception:
+                        pass
+            if force_kill_needed:
+                _force_kill_driver_process(driver_proc)
+            if self._playwright is not None:
+                playwright = self._playwright
+                self._playwright = None
+                try:
+                    async with asyncio.timeout(self.close_timeout_seconds):
+                        await playwright.stop()
+                except TimeoutError:
+                    logger.warning(
+                        "worker %s playwright.stop() timed out after %.1fs; force-killing driver",
+                        self.worker_id,
+                        self.close_timeout_seconds,
+                    )
+                    _force_kill_driver_process(driver_proc)
+                except Exception:
+                    pass
+            self._page = None
+            self._download_listener_pages.clear()
+            await self._downloads.cleanup()
+            # For a persistent context the browser dies with the context/driver teardown above;
+            # the profile dir is removed after the close releases it. A just-exited Chromium
+            # can still hold profile files (crashpad handler, SingletonLock) for a moment, so
+            # removal is retried briefly rather than failing teardown; a dir that still cannot
+            # be removed is logged and left to temp cleanup — an explicitly bounded residual
+            # rather than a silently abandoned deletion.
+            if self._profile_dir is not None:
+                profile_dir = self._profile_dir
+                self._profile_dir = None
+                for attempt in range(_PROFILE_CLEANUP_ATTEMPTS):
+                    try:
+                        shutil.rmtree(profile_dir)
+                        break
+                    except OSError:
+                        if attempt == _PROFILE_CLEANUP_ATTEMPTS - 1:
+                            logger.warning(
+                                "persistent profile %s could not be removed after the browser "
+                                "exited; leaving it to the container's /tmp lifecycle",
+                                profile_dir,
+                            )
+                        else:
+                            await asyncio.sleep(_PROFILE_CLEANUP_RETRY_SECONDS)
+            if self._display is not None:
+                display = self._display
+                self._display = None
+                try:
+                    display.close()
+                except Exception:
+                    pass
+        except asyncio.CancelledError:
+            self._force_cleanup_sync(driver_proc)
+            raise
 
     @property
     def supports_cdp_screencast(self) -> bool:

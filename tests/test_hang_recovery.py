@@ -243,6 +243,85 @@ async def test_hung_agent_command_fails_session_and_returns_503(
 
 
 @pytest.mark.asyncio
+async def test_hung_frame_protection_inside_command_timeout_fails_session_and_returns_503(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    headers = {"authorization": f"Bearer {TEST_SERVICE_TOKEN}"}
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        created = await client.post("/v1/sessions", headers=headers, json={"conversation_id": "conv_hang_mask"})
+        assert created.status_code == 200
+        body = created.json()
+        session_id = body["session_id"]
+        worker_id = body["worker_id"]
+
+        pw_worker = PlaywrightBrowserWorker(worker_id, mask_protected=True)
+        pw_worker.command_timeout_seconds = 0.05
+        pw_worker._page = SimpleNamespace(url="https://example.com/")
+
+        async def _hang_frame_protection(_page: Any) -> None:
+            await asyncio.sleep(5.0)
+
+        monkeypatch.setattr(pw_worker, "_apply_frame_protection", _hang_frame_protection)
+        registry.workers[worker_id] = pw_worker
+
+        res = await client.post(
+            f"/v1/sessions/{session_id}/agent-command",
+            headers=headers,
+            json={"type": "snapshot", "args": {}},
+        )
+        assert res.status_code == 503
+        assert "timed out" in res.json()["detail"]
+        assert registry.sessions[session_id].state == SessionState.FAILED
+        assert pw_worker.closed is True
+
+
+@pytest.mark.asyncio
+async def test_close_cancelled_by_shutdown_budget_still_force_kills_and_cleans_resources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("browser_handoff_service.runtime._child_pids", lambda _pid: [])
+    headers = {"authorization": f"Bearer {TEST_SERVICE_TOKEN}"}
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        created = (await client.post("/v1/sessions", headers=headers, json={"conversation_id": "cancel_close"})).json()
+
+        profile_dir = tmp_path / "worker_cancel_profile"
+        profile_dir.mkdir()
+        download_dir = tmp_path / "worker_cancel_downloads"
+        download_dir.mkdir()
+        proc = _FakeDriverProc()
+        display_closed = False
+
+        class _SlowClose:
+            async def close(self) -> None:
+                await asyncio.sleep(5.0)
+
+        class _FakeDisplay:
+            def close(self) -> None:
+                nonlocal display_closed
+                display_closed = True
+
+        pw_worker = PlaywrightBrowserWorker(created["worker_id"])
+        pw_worker.close_timeout_seconds = 0.2
+        pw_worker._context = cast(Any, _SlowClose())
+        pw_worker._browser = cast(Any, _SlowClose())
+        pw_worker._playwright = _fake_playwright_with_proc(proc, chromium=None, stop_delay=5.0)
+        pw_worker._profile_dir = str(profile_dir)
+        pw_worker._downloads._dir = str(download_dir)
+        pw_worker._display = cast(Any, _FakeDisplay())
+        registry.workers[created["worker_id"]] = pw_worker
+
+        # Shutdown budget expires before context.close() finishes, cancelling worker.close().
+        await registry.close_all(timeout_seconds=0.05)
+
+        assert proc.killed is True
+        assert display_closed is True
+        assert not profile_dir.exists()
+        assert not download_dir.exists()
+
+
+@pytest.mark.asyncio
 async def test_healthz_flips_to_503_after_consecutive_launch_timeouts_and_recovers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
