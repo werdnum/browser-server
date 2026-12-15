@@ -68,7 +68,7 @@ from .models import (
     form_factor_profile,
 )
 from .registry import AuthorizationError, ConflictError, NotFoundError, SessionInactiveError, SessionRegistry
-from .runtime import RuntimeUnavailable, remote_display_status, remote_viewport_mode
+from .runtime import RuntimeUnavailable, WorkerHangError, remote_display_status, remote_viewport_mode
 from .transitions import TransitionError
 
 SERVICE_TOKEN_ENV = "BROWSER_HANDOFF_SERVICE_TOKEN"
@@ -867,8 +867,7 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         reaper.cancel()
-        for session in list(registry.sessions):
-            await registry.close(session)
+        await registry.close_all()
 
 
 app = FastAPI(title="Browser Handoff Service", lifespan=lifespan)
@@ -1059,6 +1058,8 @@ def map_errors(exc: Exception) -> HTTPException:
         return HTTPException(status_code=409, detail=str(exc))
     if isinstance(exc, JarError):
         return HTTPException(status_code=400, detail=str(exc))
+    if isinstance(exc, WorkerHangError):
+        return HTTPException(status_code=503, detail=str(exc))
     if isinstance(exc, (ConflictError, TransitionError)):
         return HTTPException(status_code=409, detail=str(exc))
     # Unclassified failures collapse into an opaque 500 whose only detail is
@@ -1139,14 +1140,38 @@ async def landing_page(request: Request):
     return LANDING_PAGE_TEMPLATE.render(base_path=_public_base_path(request))
 
 
+DEFAULT_UNHEALTHY_LAUNCH_TIMEOUTS = 3
+
+
+def _unhealthy_launch_timeout_threshold() -> int:
+    raw = os.environ.get("BROWSER_UNHEALTHY_LAUNCH_TIMEOUTS", "").strip()
+    if not raw:
+        return DEFAULT_UNHEALTHY_LAUNCH_TIMEOUTS
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_UNHEALTHY_LAUNCH_TIMEOUTS
+    return max(1, value)
+
+
 @app.get("/health")
 @app.get("/healthz")
 async def health():
-    return {
-        "ok": True,
+    threshold = _unhealthy_launch_timeout_threshold()
+    consecutive_timeouts = registry.consecutive_launch_timeouts
+    ok = consecutive_timeouts < threshold
+    payload: dict[str, object] = {
+        "ok": ok,
         "active_sessions": registry.active_session_count(),
+        "consecutive_launch_timeouts": consecutive_timeouts,
         "remote_display": remote_display_status().__dict__,
     }
+    if not ok:
+        payload["reason"] = "consecutive_launch_timeouts"
+        if registry.last_launch_timeout_error:
+            payload["last_launch_timeout_error"] = registry.last_launch_timeout_error
+        return JSONResponse(payload, status_code=503)
+    return payload
 
 
 @app.post("/v1/sessions")
@@ -1883,7 +1908,10 @@ def _viewport_box(width: int, height: int, max_width: int = 760, max_height: int
 async def _expiry_loop() -> None:
     while True:
         await asyncio.sleep(1)
-        await registry.reap_expired()
+        try:
+            await registry.reap_expired()
+        except Exception:
+            logger.exception("session expiry loop failed; continuing")
 
 
 def novnc_proxy_url(session_id: str, public_base_url: str, remote_url: str) -> str:

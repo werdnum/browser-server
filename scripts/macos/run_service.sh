@@ -39,6 +39,23 @@ if [[ -z "${BROWSER_KEYCHUTE_TOKEN_FILE:-}" && -z "${BROWSER_KEYCHUTE_TOKEN:-}" 
   export BROWSER_KEYCHUTE_TOKEN_FILE="$DEFAULT_KEYCHUTE_TOKEN_FILE"
 fi
 
+# Clean up orphaned browser-server worker Chrome processes and temp dirs left behind
+# by an unclean prior exit (e.g., SIGKILL or VM crash). Scoped strictly to worker_*
+# temp profiles so a user's personal Chrome session is never touched.
+if [[ "${BROWSER_SERVER_SKIP_ORPHAN_CLEANUP:-0}" != "1" ]]; then
+  orphan_pids="$(pgrep -f -- '--user-data-dir=.*/worker_[^/]*_profile_' 2>/dev/null || true)"
+  if [[ -n "$orphan_pids" ]]; then
+    echo "browser-server: terminating orphaned worker browser pid(s): $(echo "$orphan_pids" | tr '\n' ' ')" >&2
+    # shellcheck disable=SC2086
+    kill -KILL $orphan_pids 2>/dev/null || true
+  fi
+  for tmp_root in "${TMPDIR:-}" /tmp; do
+    if [[ -n "$tmp_root" && -d "$tmp_root" ]]; then
+      find "$tmp_root" -maxdepth 1 -type d \( -name 'worker_*_profile_*' -o -name 'worker_*_downloads_*' \) -exec rm -rf {} + 2>/dev/null || true
+    fi
+  done
+fi
+
 cd "$REPO_ROOT"
 exec "$REPO_ROOT/.venv/bin/uvicorn" browser_handoff_service.main:app \
   --host "${UVICORN_HOST:-0.0.0.0}" \

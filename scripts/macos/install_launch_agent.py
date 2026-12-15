@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Install, reload, or remove the macOS Aqua LaunchAgents for browser-server.
 
-Writes two per-user LaunchAgents under ``~/Library/LaunchAgents``:
+Writes three per-user LaunchAgents under ``~/Library/LaunchAgents``:
 - ``dev.andrewgarrett.browser-server`` (KeepAlive uvicorn service in Aqua session)
 - ``dev.andrewgarrett.browser-server-updater`` (every 5 minutes git updater with best-effort active-session deferral)
+- ``dev.andrewgarrett.browser-server-watchdog`` (every 60 seconds health probe + hung-service recovery)
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from pathlib import Path
 
 SERVICE_LABEL = "dev.andrewgarrett.browser-server"
 UPDATER_LABEL = "dev.andrewgarrett.browser-server-updater"
+WATCHDOG_LABEL = "dev.andrewgarrett.browser-server-watchdog"
 CHROME_MACOS_APP = Path("/Applications/Google Chrome.app")
 
 ENV_TEMPLATE = """# browser-server macOS LaunchAgent configuration (mode 0600)
@@ -74,6 +76,27 @@ def build_updater_plist(
         "LimitLoadToSessionType": "Aqua",
         "StandardOutPath": str(log_dir / "updater.log"),
         "StandardErrorPath": str(log_dir / "updater.log"),
+    }
+    return plistlib.dumps(payload)
+
+
+def build_watchdog_plist(
+    repo_root: Path,
+    log_dir: Path,
+    interval_seconds: int = 60,
+    env_file: Path | None = None,
+) -> bytes:
+    resolved_env_file = (env_file or (Path.home() / ".config" / "browser-server" / "env")).expanduser().resolve()
+    payload = {
+        "Label": WATCHDOG_LABEL,
+        "ProgramArguments": ["/bin/bash", str(repo_root / "scripts" / "macos" / "watchdog.sh")],
+        "EnvironmentVariables": {"BROWSER_SERVER_ENV_FILE": str(resolved_env_file)},
+        "WorkingDirectory": str(repo_root),
+        "RunAtLoad": True,
+        "StartInterval": interval_seconds,
+        "LimitLoadToSessionType": "Aqua",
+        "StandardOutPath": str(log_dir / "watchdog.log"),
+        "StandardErrorPath": str(log_dir / "watchdog.log"),
     }
     return plistlib.dumps(payload)
 
@@ -136,6 +159,12 @@ def main(argv: list[str] | None = None) -> int:
         default=300,
         help="Polling interval in seconds for the self-updater LaunchAgent (default: 300).",
     )
+    parser.add_argument(
+        "--watchdog-interval",
+        type=int,
+        default=60,
+        help="Polling interval in seconds for the health watchdog LaunchAgent (default: 60).",
+    )
     args = parser.parse_args(argv)
 
     repo_root = Path(__file__).resolve().parents[2]
@@ -151,14 +180,17 @@ def main(argv: list[str] | None = None) -> int:
 
     service_plist = agents_dir / f"{SERVICE_LABEL}.plist"
     updater_plist = agents_dir / f"{UPDATER_LABEL}.plist"
+    watchdog_plist = agents_dir / f"{WATCHDOG_LABEL}.plist"
 
     if args.uninstall:
         if sys.platform == "darwin":
+            _launchctl_unload(watchdog_plist)
             _launchctl_unload(updater_plist)
             _launchctl_unload(service_plist)
+        watchdog_plist.unlink(missing_ok=True)
         updater_plist.unlink(missing_ok=True)
         service_plist.unlink(missing_ok=True)
-        print(f"Removed {service_plist} and {updater_plist}")
+        print(f"Removed {service_plist}, {updater_plist}, and {watchdog_plist}")
         return 0
 
     _ensure_venv_and_chrome(repo_root)
@@ -170,9 +202,13 @@ def main(argv: list[str] | None = None) -> int:
     updater_plist.write_bytes(
         build_updater_plist(repo_root, log_dir, interval_seconds=args.update_interval, env_file=env_file)
     )
+    watchdog_plist.write_bytes(
+        build_watchdog_plist(repo_root, log_dir, interval_seconds=args.watchdog_interval, env_file=env_file)
+    )
 
     print(f"Wrote {service_plist}")
     print(f"Wrote {updater_plist}")
+    print(f"Wrote {watchdog_plist}")
     print(f"Logs: {log_dir}")
 
     if args.no_load or sys.platform != "darwin":
@@ -180,12 +216,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if not token_ready:
         print(f"\nAction needed before loading: set BROWSER_HANDOFF_SERVICE_TOKEN in {env_file} (mode 0600),")
-        print("then run `make install-macos-agent` again to bootstrap both LaunchAgents.")
+        print("then run `make install-macos-agent` again to bootstrap the LaunchAgents.")
         return 0
 
     _launchctl_reload(service_plist)
     _launchctl_reload(updater_plist)
-    print(f"Loaded {SERVICE_LABEL} and {UPDATER_LABEL} in gui/{os.getuid()}.")
+    _launchctl_reload(watchdog_plist)
+    print(f"Loaded {SERVICE_LABEL}, {UPDATER_LABEL}, and {WATCHDOG_LABEL} in gui/{os.getuid()}.")
     return 0
 
 
