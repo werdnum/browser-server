@@ -485,6 +485,29 @@ class WebMCPCallResponse(BaseModel):
     target_origin: str | None = None
 
 
+# --- downloads ------------------------------------------------------------
+
+DownloadState = Literal["in_progress", "completed", "failed"]
+
+
+class DownloadInfo(BaseModel):
+    download_id: str
+    suggested_filename: str
+    url_redacted: str | None = None
+    state: DownloadState
+    size_bytes: int | None = None
+    mime_type: str | None = None
+    sha256: str | None = None
+    created_at: datetime
+    completed_at: datetime | None = None
+    error: str | None = None
+
+
+class DownloadListResponse(BaseModel):
+    session_id: str
+    downloads: list[DownloadInfo] = Field(default_factory=list)
+
+
 class SessionEvent(BaseModel):
     event_id: str
     session_id: str

@@ -16,14 +16,19 @@ import tempfile
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any, Literal, Protocol, cast
+from typing import Any, BinaryIO, Literal, Protocol, cast
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import anyio
 import httpx
 
-from .models import AgentCommandRequest
+from .downloads import (
+    DownloadChangeCallback,
+    SessionDownloadStore,
+    download_source_origin,
+)
+from .models import AgentCommandRequest, DownloadInfo, DownloadState
 from .security import redact_url
 from .ucp import UCPDetector
 from .webmcp import (
@@ -1495,6 +1500,13 @@ class BrowserRuntime(Protocol):
     async def webmcp_call(
         self, tool_name: str, arguments: dict[str, Any], *, expected_origin: str, timeout_seconds: float
     ) -> dict[str, Any]: ...
+    def set_download_callback(self, callback: DownloadChangeCallback | None) -> None: ...
+    def list_downloads(self) -> list[DownloadInfo]: ...
+    def get_download(self, download_id: str) -> DownloadInfo: ...
+    def get_download_wait_handle(self, download_id: str) -> tuple[DownloadInfo, asyncio.Event]: ...
+    def open_download_content(self, download_id: str) -> tuple[DownloadInfo, BinaryIO]: ...
+    def delete_download(self, download_id: str) -> DownloadInfo: ...
+    async def clear_downloads(self) -> None: ...
 
 
 DEFAULT_DISPLAY_WIDTH = 1280
@@ -1572,6 +1584,85 @@ class FakeBrowserWorker:
         # ``webmcp_handler`` handles ``webmcp_call(tool_name, arguments)``.
         self.webmcp_tools: list[dict[str, Any]] = []
         self.webmcp_handler: Callable[[str, dict[str, Any]], Any] | None = None
+        # Download fixtures and per-session download store.
+        self._downloads = SessionDownloadStore(worker_id)
+        self.click_downloads: list[dict[str, Any]] = []
+        self.url_downloads: dict[str, dict[str, Any]] = {}
+
+    def set_download_callback(self, callback: DownloadChangeCallback | None) -> None:
+        self._downloads.set_on_change(callback)
+
+    def list_downloads(self) -> list[DownloadInfo]:
+        return self._downloads.list_downloads()
+
+    def get_download(self, download_id: str) -> DownloadInfo:
+        return self._downloads.get_download(download_id)
+
+    def get_download_wait_handle(self, download_id: str) -> tuple[DownloadInfo, asyncio.Event]:
+        return self._downloads.get_wait_handle(download_id)
+
+    def open_download_content(self, download_id: str) -> tuple[DownloadInfo, BinaryIO]:
+        return self._downloads.open_content(download_id)
+
+    def delete_download(self, download_id: str) -> DownloadInfo:
+        return self._downloads.delete(download_id)
+
+    async def clear_downloads(self) -> None:
+        await self._downloads.clear()
+
+    def register_download(
+        self,
+        suggested_filename: str,
+        content: bytes | str | None,
+        *,
+        url: str | None = None,
+        mime_type: str | None = None,
+        state: DownloadState = "completed",
+        error: str | None = None,
+    ) -> DownloadInfo:
+        raw = content.encode("utf-8") if isinstance(content, str) else content
+        return self._downloads.register_bytes(
+            suggested_filename,
+            raw,
+            url=url or self.url,
+            mime_type=mime_type,
+            state=state,
+            error=error,
+        )
+
+    def complete_download(
+        self,
+        download_id: str,
+        content: bytes | str | None = None,
+        *,
+        mime_type: str | None = None,
+        error: str | None = None,
+    ) -> DownloadInfo:
+        raw = content.encode("utf-8") if isinstance(content, str) else content
+        return self._downloads.complete_registered(download_id, raw, mime_type=mime_type, error=error)
+
+    def _trigger_fake_download(self, spec: dict[str, Any], *, default_url: str | None = None) -> DownloadInfo:
+        dl_url = spec.get("url") or default_url or self.url
+        if self.confine_origins and self._confinement_active:
+            dl_origin = download_source_origin(dl_url)
+            if dl_origin is not None and dl_origin not in set(self.confine_origins):
+                return self._downloads.register_bytes(
+                    str(spec.get("filename", "download")),
+                    None,
+                    url=dl_url,
+                    state="failed",
+                    error="off-scope download blocked",
+                )
+        raw_content = spec.get("content", b"")
+        content = raw_content.encode("utf-8") if isinstance(raw_content, str) else raw_content
+        return self._downloads.register_bytes(
+            str(spec.get("filename", "download")),
+            content,
+            url=dl_url,
+            mime_type=spec.get("mime_type"),
+            state=spec.get("state", "completed"),
+            error=spec.get("error"),
+        )
 
     async def _ucp_fetch(self, url: str) -> Any:
         return self.ucp_documents.get(url)
@@ -1627,6 +1718,19 @@ class FakeBrowserWorker:
     async def command(self, request: AgentCommandRequest) -> dict[str, Any]:
         if self.closed:
             raise RuntimeError("worker is closed")
+        before_downloads = self._downloads.snapshot_states()
+        result = await self._dispatch_fake_command(request)
+        if request.type == "snapshot":
+            downloads = self._downloads.list_downloads()
+            if downloads:
+                result["downloads"] = [d.model_dump(mode="json") for d in downloads]
+        else:
+            changed = await self._downloads.settle_in_progress(before_downloads, timeout_seconds=0.0)
+            if changed:
+                result["downloads"] = [d.model_dump(mode="json") for d in changed]
+        return result
+
+    async def _dispatch_fake_command(self, request: AgentCommandRequest) -> dict[str, Any]:
         if request.type == "navigate":
             url = str(request.args["url"])
             if url in self.nav_error_urls:
@@ -1652,6 +1756,14 @@ class FakeBrowserWorker:
                     "url": redact_url(self.url)[0] if self.url else None,
                     "target_origin": origin_of(target),
                 }
+            if target in self.url_downloads:
+                self._trigger_fake_download(self.url_downloads[target], default_url=target)
+                return {
+                    "accepted": True,
+                    "download_started": True,
+                    "url": redact_url(self.url)[0] if self.url else None,
+                    "title": self.title,
+                }
             self.url = target
             self.title = f"Fixture page at {redact_url(target)[1] or target}"
             self._ref = None
@@ -1669,6 +1781,8 @@ class FakeBrowserWorker:
                 if ref != self._current_ref():
                     return stale_ref_result(ref, "missing", url, self.title)
             self.actions.append({"type": request.type, "args": request.args})
+            if request.type == "click" and self.click_downloads:
+                self._trigger_fake_download(self.click_downloads.pop(0))
             return {"accepted": True, "url": redact_url(self.url)[0] if self.url else None, "title": self.title}
         if request.type == "snapshot":
             next_ref = coerce_next_ref(request.args.get("next_ref"))
@@ -1724,6 +1838,8 @@ class FakeBrowserWorker:
             "keyboard_press",
         }:
             self.actions.append({"type": request.type, "args": request.args})
+            if request.type == "mouse_click" and self.click_downloads:
+                self._trigger_fake_download(self.click_downloads.pop(0))
             return {"accepted": True, "url": redact_url(self.url)[0] if self.url else None}
         if request.type == "navigate_back":
             return {"accepted": True, "url": redact_url(self.url)[0] if self.url else None}
@@ -2141,6 +2257,7 @@ class FakeBrowserWorker:
 
     async def close(self) -> None:
         self.closed = True
+        await self._downloads.cleanup()
 
 
 # Persistent-profile deletion at session close: a just-exited Chromium (crashpad
@@ -2206,6 +2323,50 @@ class PlaywrightBrowserWorker:
         self.remote_url: str | None = None
         self._display: LocalNovncDisplay | None = None
         self._ucp = UCPDetector(self._ucp_fetch)
+        self._downloads = SessionDownloadStore(worker_id)
+        self._download_listener_pages: set[int] = set()
+
+    def set_download_callback(self, callback: DownloadChangeCallback | None) -> None:
+        self._downloads.set_on_change(callback)
+
+    def list_downloads(self) -> list[DownloadInfo]:
+        return self._downloads.list_downloads()
+
+    def get_download(self, download_id: str) -> DownloadInfo:
+        return self._downloads.get_download(download_id)
+
+    def get_download_wait_handle(self, download_id: str) -> tuple[DownloadInfo, asyncio.Event]:
+        return self._downloads.get_wait_handle(download_id)
+
+    def open_download_content(self, download_id: str) -> tuple[DownloadInfo, BinaryIO]:
+        return self._downloads.open_content(download_id)
+
+    def delete_download(self, download_id: str) -> DownloadInfo:
+        return self._downloads.delete(download_id)
+
+    async def clear_downloads(self) -> None:
+        await self._downloads.clear()
+
+    def _on_page_download(self, download: Any) -> None:
+        blocked_reason: str | None = None
+        if self.confine_origins and self._confinement_active:
+            dl_origin = download_source_origin(getattr(download, "url", None))
+            if dl_origin is not None and dl_origin not in set(self.confine_origins):
+                blocked_reason = "off-scope download blocked"
+        self._downloads.start_playwright_download(download, blocked_reason=blocked_reason)
+
+    def _attach_download_listener(self, page: Any) -> None:
+        if page is None:
+            return
+        page_key = id(page)
+        if page_key in self._download_listener_pages:
+            return
+        on_fn = getattr(page, "on", None)
+        if not callable(on_fn):
+            return
+        self._download_listener_pages.add(page_key)
+        on_fn("download", self._on_page_download)
+        on_fn("close", lambda *_args: self._download_listener_pages.discard(page_key))
 
     async def _ucp_fetch(self, url: str) -> Any:
         """Probe a UCP well-known document with a bounded, plain HTTPS GET.
@@ -2337,7 +2498,7 @@ class PlaywrightBrowserWorker:
             # context.storage_state(indexed_db=True).
             # (Built after the incognito launch above: the headless-UA demasking probe
             # reads the live browser, so it must run once self._browser exists.)
-            context_kwargs: dict[str, Any] = {}
+            context_kwargs: dict[str, Any] = {"accept_downloads": True}
             if self.persistent:
                 # The real-profile launch runs on a real display: the OS window IS the
                 # viewport (patchright's no-fingerprint-injection posture); the form
@@ -2418,6 +2579,8 @@ class PlaywrightBrowserWorker:
                 self._page = await self._context.new_page()
             if self.headed:
                 await self._await_headed_window_geometry(self._page)
+            self._context.on("page", self._attach_download_listener)
+            self._attach_download_listener(self._page)
             if self.confine_origins:
                 await self._install_confinement(self._context)
         except Exception as exc:
@@ -2580,8 +2743,9 @@ class PlaywrightBrowserWorker:
         # trigger a navigation the route guard aborts. Reset the flag and, if such an abort escapes
         # a non-navigate action as a Playwright error, return a controlled block instead of a 500.
         self._nav_off_scope_block = None
+        before_downloads = self._downloads.snapshot_states()
         try:
-            return await self._dispatch_command(request, page)
+            result = await self._dispatch_command(request, page)
         except PlaywrightError:
             if self.confine_origins and self._nav_off_scope_block is not None:
                 return {
@@ -2591,6 +2755,15 @@ class PlaywrightBrowserWorker:
                     "target_origin": self._nav_off_scope_block,
                 }
             raise
+        if request.type == "snapshot":
+            downloads = self._downloads.list_downloads()
+            if downloads:
+                result["downloads"] = [d.model_dump(mode="json") for d in downloads]
+        else:
+            changed = await self._downloads.settle_in_progress(before_downloads)
+            if changed:
+                result["downloads"] = [d.model_dump(mode="json") for d in changed]
+        return result
 
     async def _resolve_action_target(self, request: AgentCommandRequest, page: Any) -> str | dict[str, Any]:
         """The selector a click/type_text/select should act on, or the error result to return instead.
@@ -2711,10 +2884,19 @@ class PlaywrightBrowserWorker:
                     "target_origin": origin_of(url),
                 }
             self._nav_off_scope_block = None
+            before_download_count = len(self._downloads.list_downloads())
             try:
                 await page.goto(url, wait_until="domcontentloaded")
             except PlaywrightError as exc:
                 msg = str(exc).lower()
+                if "download is starting" in msg:
+                    await self._downloads.wait_for_new_download(before_download_count, timeout_seconds=1.0)
+                    return {
+                        "accepted": True,
+                        "download_started": True,
+                        "url": redact_url(page.url)[0],
+                        "title": await self._safe_title(page),
+                    }
                 # Classify by what the ROUTE GUARD actually did, not by the (generic) net:: code: an
                 # aborted off-scope redirect (an expired session bouncing to an IdP/login origin) sets
                 # _nav_off_scope_block, and only then is it a block. A bare net::ERR_FAILED to an
@@ -2904,6 +3086,7 @@ class PlaywrightBrowserWorker:
         if request.type == "close_page":
             assert self._context is not None
             replacement = await self._context.new_page()
+            self._attach_download_listener(replacement)
             await page.close()
             self._page = replacement
             return {"closed": True, "url": None, "title": "Blank"}
@@ -3762,6 +3945,8 @@ class PlaywrightBrowserWorker:
             except Exception:
                 pass
             self._context = None
+        self._download_listener_pages.clear()
+        await self._downloads.cleanup()
         # For a persistent context the browser dies with the context above; the
         # profile dir is removed after the close releases it. A just-exited
         # Chromium can still hold profile files (crashpad handler, SingletonLock)

@@ -19,6 +19,7 @@ Implemented:
 - Form factor auto-detected from the user's aspect ratio (portrait -> mobile, landscape -> desktop); the noVNC viewport is sized to match.
 - Automatic UCP (Universal Commerce Protocol) discovery: on each accessibility `snapshot` the worker probes the current HTTPS origin's `/.well-known/ucp` profile (once per origin, cached), and when a merchant advertises shopping support it attaches a `ucp` hint to the snapshot so the driving agent can use UCP shopping without merchant-specific endpoints being hardcoded.
 - WebMCP (`document.modelContext`) discovery and invocation: on each `snapshot` the worker feature-detects same-origin tools published via `document.modelContext.getTools()` (capped in count, schema size, and total bytes) and attaches them under `webmcp_tools`. Agents invoke page-declared tools via `POST /v1/sessions/{session_id}/webmcp-call` with the discovered `expected_origin` (verified against the live document origin before execution, with bounded timeout and response size, cross-version support for Chromium 151's string-encoded args and Chrome 155+'s object args, origin-confinement aware, and usable even when `exec` is denied).
+- Session-bound file downloads: Playwright downloads triggered on any page/popup in a session are captured into an isolated per-session temporary directory (wiped on session close/expiry and sanitized resume), reported via SSE (`download_started`, `download_completed`, `download_failed`) and inline on `snapshot`/action command results, and downloadable by the agent via REST (`GET /v1/sessions/{session_id}/downloads`, `GET .../downloads/{download_id}`, `GET .../downloads/{download_id}/content`, `DELETE .../downloads/{download_id}`).
 - noVNC access is exposed through the authenticated service proxy; raw worker noVNC ports stay loopback-only.
 - Minimal human UI at `/sessions/{session_id}`.
 - SSE lifecycle event stream.
@@ -78,6 +79,24 @@ attached) fails after 10s, well inside a typical 30s client timeout, with
 Identity is the stamped attributes (ref, role, name), not the node object: a page that replaces a
 stamped node with a clone carrying those attributes produces a look-alike the check cannot tell
 apart. This is a deliberate simplification shared with every surveyed harness except Playwright.
+
+## Session downloads
+
+Browser downloads (e.g. `<a download>`, `Content-Disposition: attachment`, `Blob` exports, or popup-initiated downloads) are captured per session on any page in the browser context:
+
+- **Notifications**:
+  - SSE (`GET /v1/sessions/{session_id}/events`) emits `download_started`, `download_completed`, and `download_failed` events while the agent owns the session lease.
+  - `POST /v1/sessions/{session_id}/agent-command` attaches `result.downloads` to `snapshot` whenever the session has downloads, and to action/navigation commands when a download is started or updated during the command (with a brief post-action settle so small files finish before the command returns).
+  - Direct navigation (`navigate`) to an attachment URL handles Chromium's `Download is starting` transition cleanly instead of failing.
+- **REST retrieval** (service/agent auth, gated on active agent lease and jar revocation):
+  - `GET /v1/sessions/{session_id}/downloads` — list all downloads in the session (`DownloadListResponse`).
+  - `GET /v1/sessions/{session_id}/downloads/{download_id}?wait_seconds=10` — inspect a single download's metadata (`DownloadInfo`), optionally waiting up to 30s for an `in_progress` download to finish.
+  - `GET /v1/sessions/{session_id}/downloads/{download_id}/content?wait_seconds=10` — stream raw file bytes with `Content-Type`, RFC 5987 `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, `X-Download-Id`, and `X-Download-Sha256`. Returns `409` if still in progress or failed, `404` if unknown.
+  - `DELETE /v1/sessions/{session_id}/downloads/{download_id}` — remove a downloaded file and reclaim its session quota.
+- **Isolation & limits**:
+  - Stored in a per-worker temporary directory under server-generated IDs (`dl_<32hex>`), never using page-supplied filenames as paths. Removed on session close/expiry and cleared on sanitized resume.
+  - Origin-confined sessions cancel and reject off-scope `http(s)` / `blob:http(s)` downloads.
+  - Configurable retained-file limits via `BROWSER_DOWNLOAD_MAX_BYTES` (default 50 MiB per retained file), `BROWSER_DOWNLOAD_SESSION_MAX_BYTES` (default 100 MiB retained total per session), and `BROWSER_DOWNLOAD_MAX_COUNT` (default 50 per session). Byte limits are enforced when copying Chromium's completed temporary artifact into the session store (after which Playwright's temporary copy is deleted); Chromium's in-flight transfer prior to completion is an accepted residual bounded by session lifetime and container `/tmp` limits.
 
 ## Cookie jars (persistent authenticated browser state)
 
